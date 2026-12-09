@@ -1114,7 +1114,10 @@ function cellEvents(info, wide, lu) {
   if (info.isOff) { if (info.reason && info.reason !== "休假" && info.reason !== info.holiday) E.push([info.reason, "off-fg"]); }
   else if (info.label) E.push([info.label, "manual-fg"]);
   const lv = Object.entries(info.leaves).sort((a, b) => a[0].localeCompare(b[0], "zh-Hant"));
-  for (const [n, v] of lv) E.push([wide ? `${n} ${v || "請假"}` : `${n}${LEAVE_SHORT[v] || (v ? v[0] : "")}`, "leave-fg"]);
+  // 請假：一人照舊；多人併成一條，並標出人數（手機：「邱鎬休＋1」＝邱鎬和另外 1 人；平板：「2人：邱鎬休、博雯休」）
+  const lvShort = ([n, v]) => `${n}${LEAVE_SHORT[v] || (v ? v[0] : "")}`;
+  if (lv.length === 1) E.push([wide ? `${lv[0][0]} ${lv[0][1] || "請假"}` : lvShort(lv[0]), "leave-fg"]);
+  else if (lv.length > 1) E.push([wide ? `${lv.length}人：${lv.map(lvShort).join("、")}` : `${lvShort(lv[0])}＋${lv.length - 1}`, "leave-fg"]);
   // 執行案件、一般記事：每一件各一條（一天有好幾件也都列出來，放不下才顯示＋N）
   for (const e of entriesOf(info.task.case)) E.push([e.text, "case-fg"]);
   for (const e of entriesOf(info.task.note)) E.push([e.text, "note-fg"]);
@@ -3436,4 +3439,3 @@ startup();
 </script>
 </body>
 </html>
-
