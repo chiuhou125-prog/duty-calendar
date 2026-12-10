@@ -219,6 +219,10 @@
   .lineup:empty { display: none; }
   .lineup { margin-top: 12px; }
   .lu-head { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 800; }
+  .swapinfo { background: color-mix(in srgb, var(--manual-fg) 12%, var(--surface2)); border-left: 4px solid var(--manual-fg); border-radius: 10px;
+    padding: 9px 12px; margin-top: 8px; font-size: 14px; line-height: 1.55; }
+  #d-swapbox > .lnk { margin-top: 6px; }
+  .swprev { margin-top: 10px; font-size: 13.5px; line-height: 1.6; background: var(--surface2); border-radius: 10px; padding: 8px 10px; }
   .lnk { border: 0; background: transparent; color: var(--accent); font-weight: 700; font-size: 13px; cursor: pointer; padding: 4px 2px; }
   .lu-head .lnk { margin-left: auto; }
   .lu-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
@@ -417,6 +421,7 @@
       <button class="x" data-close="day" aria-label="關閉">✕</button>
     </div>
     <div class="card"><div id="d-default"></div><div class="res" id="d-result"></div><div class="lvsum" id="d-leave-sum"></div></div>
+    <div id="d-swapbox"></div>
     <div class="lineup" id="d-lineup"></div>
 
     <div id="d-flags"></div>
@@ -445,6 +450,7 @@
         <div class="sec">說明／標籤（例如：輪休、停休、專案勤務）</div>
         <input type="text" id="d-reason" data-ro>
 
+        <div class="hint hidden" id="d-swap-locked" style="margin-top:14px">🔁 這天是和他隊對換的值班，要改請用上方的「取消換班」。</div>
         <details class="swap" id="d-swap">
           <summary id="d-swap-sum">換班調整</summary>
           <div class="grid2">
@@ -583,6 +589,10 @@
         <div class="sh-sub">每次輪到本隊值班，值班往下一位移動，大備是再下一位，其餘二備。輪到的人請假，由下一位遞補，之後照順序往下。</div>
       </div>
       <button class="x" data-close="lineup" aria-label="關閉">✕</button>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn grow" id="l-join" data-ro>👥 新同仁加入</button>
+      <button class="btn grow" id="l-leave" data-ro>👋 同仁調離</button>
     </div>
     <div class="seg" id="l-team" style="margin-top:12px"></div>
     <div class="card" id="l-now"></div>
@@ -1108,6 +1118,8 @@ function cellEvents(info, wide, lu) {
   else if (info.role === "duty") E.push([wide ? `值班 ${info.bCycle}`.trim() : (info.bCycle.replace("/", "") || "本隊值班"), "duty-fg"]);
   else if (info.role === "duty_off") E.push(["本隊值班日", "muted"]);
   else if (info.role === "reserve") E.push(["預備", "reserve-fg"]);
+  const sw = swapOf(info.task);   // 和他隊對換的值班
+  if (sw) E.push([wide ? `🔁與${sw.with}換班` : `🔁${sw.with}`, "manual-fg"]);
   const fl = info.flags || [];     // 有期限的本月重點（還沒完成的）
   if (fl.length) E.push([fl.length > 1 ? `🚩${fl.length}項重點` : `🚩${fl[0].text}`, "off-fg"]);
   if (info.holiday) E.push([info.holiday, "holiday-fg"]);
@@ -1422,6 +1434,9 @@ function refreshDaySheet(full) {
   const hol = state.rules.holidayName(dt), t = task(d);
   $("#d-title").textContent = `${dt.getMonth() + 1}月${dt.getDate()}日　星期${WD[dt.getDay()]}`;
   renderDayFlags();
+  renderSwapBox();
+  const swLocked = !!swapOf(t);
+  $("#d-swap").classList.toggle("hidden", swLocked); $("#d-swap-locked").classList.toggle("hidden", !swLocked);
   $("#d-sub").textContent = `${dt.getFullYear()} 年（民國 ${dt.getFullYear() - 1911} 年）` + (hol ? `・${hol}` : "") + (d === ymd(new Date()) ? "・今天" : "");
   $("#d-meta").textContent = norm(t.updatedAt) ? `最後修改：${norm(t.updatedBy) || "（未具名）"}・${norm(t.updatedAt)}` : "";
   $("#d-default").textContent = "預設　" + describe(dayInfo(dt, {}));
@@ -1581,7 +1596,8 @@ async function confirmDiscard() {
   return true;
 }
 function resetFields() {
-  segSet($("#d-status"), "預設"); $("#d-reason").value = ""; $("#d-duty").value = ""; $("#d-b").value = "";
+  segSet($("#d-status"), "預設"); $("#d-reason").value = "";
+  if (!swapOf(task(state.selected))) { $("#d-duty").value = ""; $("#d-b").value = ""; }
   $("#d-lu-sel").querySelectorAll("select").forEach(el => { el.value = ""; });
   refreshDaySheet(false);
 }
@@ -1685,6 +1701,128 @@ async function removeLeave(dates, name) {
 }
 
 // ==========================================
+// 🔁 與他隊對換值班（兩天一組：本隊 A 天 ⇄ 他隊 B 天）
+//   本隊原本那天：值班隊改成對方；對方那天：改本隊值班、沿用原本那天的班別（B1日/B2夜…）。
+//   值班人員照順序往下排（以實際值班日計算）。兩天都記下 swap，可以一起取消。
+// ==========================================
+const swapOf = t => (t && t.swap && typeof t.swap === "object" && t.swap.date && t.swap.with ? t.swap : null);
+const SWAP_RANGE = [-45, 150];
+/** 某隊（含換班後）的值班日，排除已經換過班的日子 */
+function squadDays(squad, exceptDay) {
+  const out = [], today = new Date();
+  for (let d = addDays(today, SWAP_RANGE[0]); d <= addDays(today, SWAP_RANGE[1]); d = addDays(d, 1)) {
+    const k = ymd(d);
+    if (k === exceptDay || swapOf(task(k))) continue;
+    if (dayInfo(d).squad === squad) out.push(k);
+  }
+  return out;
+}
+const dayOpt = (d, sel) => `<option value="${d}"${d === sel ? " selected" : ""}>${mdw(d)}${d === ymd(new Date()) ? "・今天" : d < ymd(new Date()) ? "・已過" : ""}</option>`;
+/** 一次改好幾天、每天改的欄位不同（null＝清除） */
+async function applyMulti(changesByDate, doneMsg) {
+  const dates = Object.keys(changesByDate).sort();
+  if (!state.online) { alertBox("離線模式", "目前離線，無法修改。"); return false; }
+  if (state.openSheet === "day" && dates.includes(state.selected) && !(await confirmDiscard())) return false;
+  const meta = { updatedBy: state.identity.name || "未具名", updatedAt: nowStr() }, body = {};
+  for (const d of dates) {
+    for (const [k, v] of Object.entries(changesByDate[d])) body[`${d}/${k}`] = v === "" ? null : v;
+    for (const [k, v] of Object.entries(meta)) body[`${d}/${k}`] = v;
+  }
+  state.busy++;
+  try { await fb("PATCH", "", TASKS_URL, body); }
+  catch (e) { handleError(e, "修改失敗"); return false; }
+  finally { state.busy--; }
+  for (const d of dates) applyLocal(d, Object.assign({}, changesByDate[d], meta));
+  saveCache();
+  if (state.openSheet === "day" && dates.includes(state.selected)) loadFields(state.selected);
+  renderCalendar();
+  toast(`✔ ${doneMsg}`); setStatus(`✔ ${doneMsg}（${hhmm()}）`);
+  return true;
+}
+function swapText(d, sw) {
+  const my = state.rules.my;
+  return sw.dir === "out" ? `本隊 ${mdw(d)} ⇄ ${sw.with} ${mdw(sw.date)}：這天改由${sw.with}值班，本隊改到 ${mdw(sw.date)}。`
+                          : `本隊 ${mdw(sw.date)} ⇄ ${sw.with} ${mdw(d)}：這天原本${sw.with}值班，改由${my}值班（從 ${mdw(sw.date)} 換過來）。`;
+}
+function renderSwapBox() {
+  const box = $("#d-swapbox");
+  if (!box) return;
+  const d = state.selected, t = task(d), sw = swapOf(t), info = dayInfo(parseYmd(d)), my = state.rules.my;
+  const ro = state.online ? "" : " disabled";
+  if (sw) {
+    box.innerHTML = `<div class="swapinfo"><div><b>🔁 與${esc(sw.with)}換班</b></div><div>${esc(swapText(d, sw))}</div>` +
+      (sw.note ? `<div class="hint">說明：${esc(sw.note)}</div>` : "") +
+      `<div class="hint">${esc(sw.by || "")} ${esc(shortAt(sw.at))} 登記</div>` +
+      `<button class="lnk" id="d-swap-cancel" style="color:var(--off-fg)"${ro}>取消換班（兩天都還原）</button></div>`;
+  } else if (info.squad === my || (info.squad !== "未知" && state.rules.squads().includes(info.squad))) {
+    box.innerHTML = `<button class="lnk" id="d-swap-btn"${ro}>🔁 ${info.squad === my ? "這天的值班和他隊對換" : `和${esc(info.squad)}對換值班`}</button>`;
+  } else box.innerHTML = "";
+}
+function openSwapDialog(d) {
+  const my = state.rules.my, info = dayInfo(parseYmd(d)), ours = info.squad === my;
+  const others = state.rules.squads().filter(s => s !== my);
+  if (!others.length) { alertBox("沒有其他隊", "輪值規則裡沒有其他隊可以換。"); return; }
+  const defSquad = ours ? (others.includes(state.rules.reserve) ? state.rules.reserve : others[0]) : info.squad;
+  const html = ours
+    ? `<div class="grid2" style="margin-top:10px"><span>對方</span><select id="sw-squad">${others.map(s => `<option${s === defSquad ? " selected" : ""}>${esc(s)}</option>`).join("")}</select>
+        <span>對方值班日</span><select id="sw-day"></select>
+        <span>說明</span><input type="text" id="sw-note" maxlength="40" placeholder="可不填，例如：配合專案勤務"></div>
+       <div class="swprev" id="sw-prev"></div>`
+    : `<div class="grid2" style="margin-top:10px"><span>本隊值班日</span><select id="sw-day"></select>
+        <span>說明</span><input type="text" id="sw-note" maxlength="40" placeholder="可不填"></div>
+       <div class="swprev" id="sw-prev"></div>`;
+  const fill = w => {
+    const S = ours ? w.querySelector("#sw-squad").value : info.squad;
+    const days = squadDays(ours ? S : my, d), sel = w.querySelector("#sw-day"), keep = sel.value;
+    const near = days.find(x => x >= d) || days[days.length - 1] || "";
+    sel.innerHTML = days.length ? days.map(x => dayOpt(x, keep && days.includes(keep) ? keep : near)).join("") : `<option value="">（前後幾個月都沒有可換的日子）</option>`;
+    prev(w);
+  };
+  const prev = w => {
+    const S = ours ? w.querySelector("#sw-squad").value : info.squad, other = w.querySelector("#sw-day").value;
+    if (!other) { w.querySelector("#sw-prev").textContent = ""; return; }
+    const ourDay = ours ? d : other, theirDay = ours ? other : d;
+    const b = dayInfo(parseYmd(ourDay)).bCycle;
+    w.querySelector("#sw-prev").innerHTML = `換班後：<br>・${esc(mdw(ourDay))} 改由 <b>${esc(S)}</b> 值班<br>・${esc(mdw(theirDay))} 改由 <b>${esc(my)}</b> 值班${b ? `（${esc(b)}）` : ""}<br>` +
+      `<span class="hint">值班人員照順序往下排；補休、預備會跟著重新計算。</span>`;
+  };
+  return formBox("🔁 與他隊換班", html, "確定換班", async w => {
+    const S = ours ? w.querySelector("#sw-squad").value : info.squad, other = w.querySelector("#sw-day").value, note = w.querySelector("#sw-note").value.trim();
+    if (!other) return "請選要對換的日子";
+    const ourDay = ours ? d : other, theirDay = ours ? other : d;
+    if (swapOf(task(ourDay)) || swapOf(task(theirDay))) return "其中一天已經換過班了，請先取消那次換班";
+    const b = dayInfo(parseYmd(ourDay)).bCycle || "", at = nowStr(), by = whoAmI();
+    const base = { with: S, by, at };
+    if (note) base.note = note;
+    return applyMulti({
+      [ourDay]: { dutySquad: S, bCycle: null, swap: Object.assign({ date: theirDay, dir: "out" }, base) },
+      [theirDay]: { dutySquad: my, bCycle: b || null, swap: Object.assign({ date: ourDay, dir: "in" }, base) },
+    }, `已登記與${S}換班（${md(ourDay)} ⇄ ${md(theirDay)}）`);
+  }, {
+    msg: ours ? `本隊 ${mdw(d)}${info.bCycle ? `（${info.bCycle}）` : ""} 的值班，要和哪一隊的哪一天對換？` : `這天是${info.squad}值班。本隊哪一天的值班要換過來？`,
+    onOpen: w => {
+      if (ours) w.querySelector("#sw-squad").addEventListener("change", () => fill(w));
+      w.querySelector("#sw-day").addEventListener("change", () => prev(w));
+      fill(w);
+    }, noFocus: true,
+  });
+}
+/** 取消換班：兩天的值班隊、班別、換班紀錄一起清掉 */
+function swapUndoChanges(d) {
+  const sw = swapOf(task(d)), out = { [d]: { dutySquad: null, bCycle: null, swap: null } };
+  const p = sw && swapOf(task(sw.date));
+  if (p && p.date === d) out[sw.date] = { dutySquad: null, bCycle: null, swap: null };
+  return out;
+}
+async function cancelSwap(d) {
+  const sw = swapOf(task(d));
+  if (!sw) return;
+  const ch = swapUndoChanges(d), days = Object.keys(ch).sort();
+  if (!(await confirmBox("取消換班", `取消和${sw.with}的換班？\n${days.map(x => mdw(x)).join("、")} 會恢復原本的值班安排。`, "取消換班", true))) return;
+  await applyMulti(ch, "已取消換班");
+}
+
+// ==========================================
 // ☑ 多選
 // ==========================================
 function renderMultibar() {
@@ -1737,9 +1875,15 @@ async function applyBatch() {
   }
 }
 async function resetBatch() {
-  const n = state.multi.size;
-  if (await confirmBox("還原預設", `這 ${n} 天的手動調整（本隊狀態、說明、換班）都會清除，\n人員請假、案件與記事不受影響。`, "還原"))
-    applyPatch(Array.from(state.multi).sort(), Object.fromEntries(ADJUST_KEYS.map(k => [k, null])), "已還原預設");
+  const n = state.multi.size, days = Array.from(state.multi).sort();
+  const swapped = days.filter(d => swapOf(task(d)));
+  if (!(await confirmBox("還原預設", `這 ${n} 天的手動調整（本隊狀態、說明、換班）都會清除，\n人員請假、案件與記事不受影響。` +
+      (swapped.length ? `\n\n其中 ${swapped.length} 天是和他隊對換的值班，對方那天也會一起還原。` : ""), "還原"))) return;
+  const ch = {};
+  for (const d of days) ch[d] = Object.fromEntries(ADJUST_KEYS.map(k => [k, null]));
+  for (const d of swapped) for (const [k, v] of Object.entries(swapUndoChanges(d))) ch[k] = Object.assign(ch[k] || {}, v);
+  for (const d of days) ch[d].swap = null;
+  applyMulti(ch, "已還原預設");
 }
 
 // ==========================================
@@ -1921,6 +2065,138 @@ function setupLineupEvents() {
     $("#lineup-sheet .body").scrollTop = 0;
   });
   $("#l-save").onclick = saveLineup;
+  $("#l-join").onclick = async () => { if (await confirmLineupDiscard()) openJoinDialog({ team: state.lu.team }); };
+  $("#l-leave").onclick = async () => { if (await confirmLineupDiscard()) openLeaveDialog(); };
+}
+
+// ==========================================
+// 👥 人員異動：新同仁加入輪值、同仁調離（改值班順序＋成員名冊，必要時一起移除帳號）
+// ==========================================
+const clonePeriod = p => ({ start: p.start, order: p.order.slice(), backup: p.backup.slice(), keeper: p.keeper, first: p.first || "" });
+/** 確保 start 那天有一筆變更（沒有就用當時的名單複製一筆），回傳複本陣列 */
+function periodsFrom(periods, start) {
+  const ps = periods.map(clonePeriod);
+  if (!ps.some(p => p.start === start)) {
+    let eff = null; for (const p of ps) if (p.start <= start) eff = p;
+    ps.push(eff ? Object.assign(clonePeriod(eff), { start, first: "" }) : { start, order: [], backup: [], keeper: "", first: "" });
+  }
+  return ps;
+}
+const inPeriod = (p, n) => p.order.includes(n) || p.backup.includes(n) || p.keeper === n;
+/** 某隊從 start 起（含之後已排好的變更）是否還有這個人 */
+const teamHas = (T, n, start) => { const ps = state.lineup[T].periods, eff = periodAt(T, start); return (eff && inPeriod(eff, n)) || ps.some(p => p.start > start && inPeriod(p, n)); };
+function periodsWithout(periods, name, start) {
+  const ps = periodsFrom(periods, start).map(p => p.start < start ? p : Object.assign(p, {
+    order: p.order.filter(x => x !== name), backup: p.backup.filter(x => x !== name),
+    keeper: p.keeper === name ? "" : p.keeper, first: p.first === name ? "" : p.first }));
+  return parseLineupTeam({ periods: ps }).periods;
+}
+function periodsWith(periods, name, start, how, after) {
+  const ps = periodsFrom(periods, start).map(p => {
+    if (p.start < start) return p;
+    p.order = p.order.filter(x => x !== name); p.backup = p.backup.filter(x => x !== name);
+    if (p.keeper === name) p.keeper = "";
+    if (how === "backup") p.backup.push(name);
+    else { const i = after ? p.order.indexOf(after) : -1; if (i >= 0) p.order.splice(i + 1, 0, name); else p.order.push(name); }
+    return p;
+  });
+  return parseLineupTeam({ periods: ps }).periods;
+}
+/** 從某天起的本隊值班日（給下拉選單用） */
+const upcomingDutyDays = () => dutyDaysBetween(addDays(new Date(), -1), addDays(new Date(), 150)).filter(d => d >= ymd(new Date()));
+const previewTeam = (T, periods, start) => {
+  const lu = Object.assign({}, state.lineup, { [T]: { periods } });
+  const days = dutyDaysBetween(parseYmd(start), addDays(parseYmd(start), 80)).slice(0, 4);
+  const map = days.length ? lineupMap(days[days.length - 1], lu) : new Map();
+  return days.map(d => { const R = (map.get(d) || {})[T]; return R ? `${md(d)} 值班 ${R.duty || "未排"}・大備 ${R.standby || "—"}` : ""; }).filter(Boolean);
+};
+async function writeRoster(text) {
+  try { await fb("PATCH", "", SETTINGS_URL, { "rules/members": text }); await syncSettings(); renderAll(); return true; }
+  catch (e) { handleError(e, "成員名冊沒有更新"); return false; }
+}
+
+function openJoinDialog(preset = {}) {
+  if (!state.online) { alertBox("離線模式", "目前離線，無法修改。"); return; }
+  const days = upcomingDutyDays();
+  if (!days.length) { alertBox("沒有值班日", "接下來沒有本隊值班日，無法排入。"); return; }
+  const team0 = TEAMS.includes(preset.team) ? preset.team : (state.lu && state.lu.team) || normalizeTeam(state.identity.team) || "B1";
+  const html = `<div class="grid2" style="margin-top:10px">
+      <span>姓名</span><input type="text" id="jn-name" list="roster-list" value="${esc(preset.name || "")}" autocomplete="off">
+      <span>小隊</span>${segH("jn-team", TEAMS.map(T => [T, `${T} 小隊`]), TEAMS.includes(team0) ? team0 : "B1")}
+      <span>從哪天開始</span><select id="jn-start">${days.map((d, i) => `<option value="${d}">${mdw(d)}${i === 0 ? "・下一次值班" : ""}</option>`).join("")}</select>
+      <span>怎麼排</span>${segH("jn-how", [["order", "排進輪值"], ["backup", "先只當二備"]], "order")}
+      <span id="jn-after-l">排在誰後面</span><select id="jn-after"></select></div>
+    <label class="chk" style="margin-top:10px"><input type="checkbox" id="jn-roster" checked> 加到成員名冊（登記請假時選得到他）</label>
+    <div class="swprev" id="jn-prev"></div>`;
+  const calc = w => {
+    const name = fval(w, "#jn-name"), T = segVal(w, "#jn-team"), start = w.querySelector("#jn-start").value, how = segVal(w, "#jn-how");
+    const eff = periodAt(T, start), sel = w.querySelector("#jn-after"), keep = sel.value;
+    const order = eff ? eff.order.filter(x => x !== name) : [];
+    sel.innerHTML = `<option value="">最後面</option>` + order.map(n => `<option${n === keep ? " selected" : ""}>${esc(n)}</option>`).join("");
+    sel.disabled = how === "backup"; w.querySelector("#jn-after-l").style.opacity = how === "backup" ? .4 : 1;
+    w.querySelector("#jn-roster").closest("label").style.display = state.rules.members.includes(name) ? "none" : "";
+    if (!name) { w.querySelector("#jn-prev").textContent = ""; return; }
+    const ps = periodsWith(state.lineup[T].periods, name, start, how, sel.value), p = ps.find(x => x.start === start);
+    const pv = previewTeam(T, ps, start);
+    w.querySelector("#jn-prev").innerHTML = `從 ${esc(mdw(start))} 起 ${T}：<b>${esc(p.order.join(" → ") || "（沒有人）")}</b>` +
+      (p.backup.length ? `；二備 ${esc(p.backup.join("、"))}` : "") + (pv.length ? `<br><span class="hint">${pv.map(esc).join("<br>")}</span>` : "");
+  };
+  return formBox("👥 新同仁加入輪值", html, "加入", async w => {
+    const name = fval(w, "#jn-name"), T = segVal(w, "#jn-team"), start = w.querySelector("#jn-start").value, how = segVal(w, "#jn-how"), after = w.querySelector("#jn-after").value;
+    if (!name || BAD_KEY.test(name)) return "請輸入姓名（不能有 . $ # [ ] / 這些符號）";
+    const other = TEAMS.find(x => x !== T && teamHas(x, name, start));
+    if (other && !(await confirmBox("已在別的小隊", `${name} 目前排在 ${other} 小隊。要從 ${mdw(start)} 起改到 ${T} 嗎？`, "改到 " + T))) return false;
+    let ps;
+    try { ps = await latestPeriods(T); } catch (e) { return e.message; }
+    if (other) {
+      let po; try { po = await latestPeriods(other); } catch (e) { return e.message; }
+      if (!(await writeLineupTeam(other, periodsWithout(po, name, start), `${name} 已從 ${other} 移出`))) return false;
+    }
+    if (!(await writeLineupTeam(T, periodsWith(ps, name, start, how, after), `${name} 從 ${mdw(start)} 起加入 ${T}${how === "backup" ? "（二備）" : "輪值"}`))) return false;
+    if (w.querySelector("#jn-roster").checked && !state.rules.members.includes(name)) await writeRoster(membersAdd(name, T));
+    if (state.openSheet === "lineup" && state.lu) { state.lu.team = T; state.lu.dirty = false; luSetStart(start); }
+  }, { onOpen: w => { w.addEventListener("input", () => calc(w)); w.addEventListener("change", () => calc(w)); calc(w); }, noFocus: !!preset.name });
+}
+
+function openLeaveDialog(preset = {}) {
+  if (!state.online) { alertBox("離線模式", "目前離線，無法修改。"); return; }
+  const days = upcomingDutyDays(), today = ymd(new Date());
+  if (!days.length) { alertBox("沒有值班日", "接下來沒有本隊值班日。"); return; }
+  const names = [];
+  for (const T of TEAMS) for (const p of state.lineup[T].periods) if (p.start >= (periodAt(T, today) || {}).start || p === periodAt(T, today))
+    for (const n of [...p.order, ...p.backup, p.keeper]) if (n && !names.includes(n)) names.push(n);
+  for (const n of state.rules.members) if (!names.includes(n)) names.push(n);
+  if (preset.name && !names.includes(preset.name)) names.unshift(preset.name);
+  if (!names.length) { alertBox("沒有人員", "值班順序和成員名冊裡都沒有人。"); return; }
+  const html = `<div class="grid2" style="margin-top:10px">
+      <span>誰</span><select id="lv-name">${names.map(n => `<option${n === preset.name ? " selected" : ""}>${esc(n)}</option>`).join("")}</select>
+      <span>從哪天起不排</span><select id="lv-start">${days.map((d, i) => `<option value="${d}">${mdw(d)}${i === 0 ? "・下一次值班" : ""}</option>`).join("")}</select></div>
+    <label class="chk" style="margin-top:10px"><input type="checkbox" id="lv-roster" checked> 從成員名冊移除（以前的請假、記事紀錄會保留）</label>
+    ${preset.fromAdmin ? "" : `<div class="hint" id="lv-acct" style="margin-top:6px"></div>`}
+    <div class="swprev" id="lv-prev"></div>`;
+  const calc = w => {
+    const name = w.querySelector("#lv-name").value, start = w.querySelector("#lv-start").value;
+    const teams = TEAMS.filter(T => teamHas(T, name, start));
+    const lines = teams.map(T => { const ps = periodsWithout(state.lineup[T].periods, name, start), p = ps.find(x => x.start === start) || periodAt(T, start, { [T]: { periods: ps } });
+      return `${T}：<b>${esc(p ? p.order.join(" → ") || "（沒有人）" : "")}</b>${p && p.keeper ? `｜械管 ${esc(p.keeper)}` : ""}`; });
+    w.querySelector("#lv-prev").innerHTML = teams.length ? `從 ${esc(mdw(start))} 起不再排 ${esc(name)}，之後：<br>${lines.join("<br>")}` : `${esc(name)} 沒有排在 ${esc(mdw(start))} 之後的值班順序裡。`;
+    w.querySelector("#lv-roster").closest("label").style.display = state.rules.members.includes(name) ? "" : "none";
+    const acct = w.querySelector("#lv-acct");
+    if (acct) acct.textContent = canAdmin() ? "如果他有個人帳號，記得到「⚙ 設定 → 🛡 管理後台」移除，他的手機、電腦才會登出。" : "如果他有個人帳號，請管理者到管理後台移除，他的手機、電腦才會登出。";
+  };
+  return formBox("👥 同仁調離", html, "確定調離", async w => {
+    const name = w.querySelector("#lv-name").value, start = w.querySelector("#lv-start").value;
+    const teams = TEAMS.filter(T => teamHas(T, name, start));
+    for (const T of teams) {
+      let ps; try { ps = await latestPeriods(T); } catch (e) { return e.message; }
+      const after = periodsWithout(ps, name, start), p = periodAt(T, start, { [T]: { periods: after } });
+      if (p && !p.order.length && !(await confirmBox("順序會變空的", `${T} 小隊移掉 ${name} 後就沒有人排值班了，確定嗎？`, "確定", true))) return false;
+      if (!(await writeLineupTeam(T, after, `${name} 從 ${mdw(start)} 起不再排 ${T} 值班`))) return false;
+    }
+    if (w.querySelector("#lv-roster").checked && state.rules.members.includes(name)) await writeRoster(membersRemove(name));
+    if (!teams.length && !w.querySelector("#lv-roster").checked) return "沒有需要改的地方";
+    if (state.openSheet === "lineup" && state.lu) { state.lu.dirty = false; luLoadDraft(); renderLineupEditor(); }
+  }, { onOpen: w => { w.addEventListener("change", () => calc(w)); calc(w); }, noFocus: true });
 }
 
 // ==========================================
@@ -2647,6 +2923,10 @@ async function onAdminClick(e) {
     A.lastInvite = { phone, name, code, exp };
     await syncSettings(); await loadAdmin(); renderAdmin(); renderAll();
     $("#admin-sheet .body").scrollTop = 0;
+    if (TEAMS.includes(team) && !TEAMS.some(T => teamHas(T, name, ymd(new Date())))) {
+      const ans = await ask("要排進值班嗎？", `${name} 還沒排進 ${team} 小隊的值班順序。`, [["later", "之後再說", ""], ["yes", "現在排", "primary"]]);
+      if (ans === "yes") openJoinDialog({ name, team });
+    }
     return;
   }
   if (act === "reissue") {
@@ -2667,12 +2947,25 @@ async function onAdminClick(e) {
   }
   if (act === "remove") {
     const s = A.staff[p];
-    const inLineup = TEAMS.some(T => state.lineup[T].periods.some(x => [...x.order, ...x.backup, x.keeper].includes(s.name)));
-    if (!(await confirmBox("移除同仁", `移除「${s.name}」（${p}）？\n他所有啟用過的手機、電腦會立刻看不到行事曆。${inLineup ? "\n\n⚠ 他還在值班人員順序裡，記得到「值班人員順序」把他移出。" : ""}`, "移除", true))) return;
+    const nextDuty = upcomingDutyDays()[0], inLineup = !!nextDuty && TEAMS.some(T => teamHas(T, s.name, nextDuty));
+    let alsoLineup = false;
+    if (inLineup) {
+      const ans = await ask("移除同仁", `移除「${s.name}」（${p}）？\n他所有啟用過的手機、電腦會立刻看不到行事曆。\n\n他還在值班人員順序裡，要從下一次值班（${mdw(nextDuty)}）起不再排他嗎？`,
+        [["cancel", "取消", ""], ["acct", "只移除帳號", ""], ["both", "移除，也不再排值班", "danger"]]);
+      if (ans === "cancel" || !ans) return;
+      alsoLineup = ans === "both";
+    } else if (!(await confirmBox("移除同仁", `移除「${s.name}」（${p}）？\n他所有啟用過的手機、電腦會立刻看不到行事曆。`, "移除", true))) return;
     const body = { [`staff/${p}`]: null, [`invites/${p}`]: null, "dutySettings/rules/members": membersRemove(s.name) };
     for (const [uid, d] of Object.entries(A.devices || {})) if (d && d.phone === p) body[`devices/${uid}`] = null;
     for (const k of ["a1", "a2"]) if (A.admins[k] === p) body[`admins/${k}`] = null;
-    if (await admWrite(body, `已移除 ${s.name}`)) { A.openRow = ""; await syncSettings(); await loadAdmin(); renderAdmin(); renderAll(); }
+    if (await admWrite(body, `已移除 ${s.name}`)) {
+      A.openRow = "";
+      if (alsoLineup) for (const T of TEAMS) if (teamHas(T, s.name, nextDuty)) {
+        try { await writeLineupTeam(T, periodsWithout(await latestPeriods(T), s.name, nextDuty), `${s.name} 已帳號移除，${mdw(nextDuty)} 起不再排值班`); }
+        catch (e) { handleError(e, "值班順序沒有更新"); }
+      }
+      await syncSettings(); await loadAdmin(); renderAdmin(); renderAll();
+    }
     return;
   }
   if (act === "rmdev") {
@@ -3386,6 +3679,10 @@ function setupEvents() {
   for (const id of ["#d-duty", "#d-b"]) $(id).addEventListener("change", () => refreshDaySheet(false));
   $("#d-save").onclick = () => saveDay();
   $("#d-reset").onclick = resetFields;
+  $("#d-swapbox").addEventListener("click", e => {
+    if (e.target.closest("#d-swap-btn:not([disabled])")) openSwapDialog(state.selected);
+    else if (e.target.closest("#d-swap-cancel:not([disabled])")) cancelSwap(state.selected);
+  });
   $("#d-leave-add").onclick = async () => {
     if (await addLeave([state.selected], $("#d-leave-name").value, $("#d-leave-type").value)) $("#d-leave-name").value = "";
   };
